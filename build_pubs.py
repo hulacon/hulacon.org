@@ -190,6 +190,7 @@ NAV = """  <header class="site-header">
         <li><a href="people.html">People</a></li>
         <li><a href="publications.html" class="is-active">Publications</a></li>
         <li><a href="code.html">Code</a></li>
+        <li><a href="https://learn.hulacon.org/">Learn</a></li>
         <li><a href="join.html">Join Us</a></li>
         <li><a href="contact.html">Contact</a></li>
       </ul>
@@ -210,6 +211,7 @@ FOOTER = """  <footer class="site-footer">
             <li><a href="people.html">People</a></li>
             <li><a href="publications.html">Publications</a></li>
             <li><a href="code.html">Code &amp; Tools</a></li>
+            <li><a href="https://learn.hulacon.org/">Learn</a></li>
             <li><a href="join.html">Join Us</a></li>
             <li><a href="contact.html">Contact</a></li>
           </ul>
