@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>RA app check: sign-in + Graph on O365_hulacon_RAs</title>
+<!-- Diagnostic for the RA portal's Entra app: sign-in, token scopes, site access and scoping.
+     Serve this folder and open it at a redirect URI IT registered, e.g.
+       python3 -m http.server 8000   ->   http://localhost:8000/
+     Nothing is stored anywhere but this browser's session storage. -->
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@4.30.0/lib/msal-browser.min.js"
+        integrity="sha384-RGxxfG5yRS8DLU7ZJ8OoLhbV/BsJFHyPuMVHrTLbpj3t5Z15LnviJmaznKY/a7LZ"
+        crossorigin="anonymous"></script>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6b6b70; --bg:#fbfbfa; --card:#fff; --line:#e3e3e0;
+          --pass:#1f7a45; --fail:#b3261e; --warn:#8a5a00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#ececec; --muted:#a0a0a6; --bg:#17171a; --card:#202024; --line:#34343a;
+            --pass:#5cc98a; --fail:#ff8a80; --warn:#e8b75a; } }
+  body { font: 15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg);
+         max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; margin-bottom: .2rem; } .lede { color:var(--muted); margin-top:0; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding: .8rem 1rem; margin: 1rem 0; }
+  h2 { font-size: 1rem; margin: .2rem 0 .6rem; }
+  button { font: inherit; padding: .35rem .8rem; border-radius:6px; border:1px solid var(--line);
+           background:var(--bg); color:var(--fg); cursor:pointer; margin-right:.4rem; }
+  button:disabled { opacity:.45; cursor:default; }
+  input[type=text] { font: 13px ui-monospace, monospace; width: 100%; box-sizing: border-box; padding:.3rem;
+           background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:4px; }
+  table { border-collapse: collapse; width:100%; font-size: 14px; }
+  td, th { text-align:left; vertical-align:top; padding:.3rem .4rem; border-top:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  .PASS { color:var(--pass); font-weight:600; } .FAIL { color:var(--fail); font-weight:600; }
+  .INFO, .SKIP { color:var(--warn); font-weight:600; }
+  code, pre { font: 13px ui-monospace, monospace; } pre { white-space: pre-wrap; margin:0; }
+  #report { width:100%; min-height: 10rem; font: 12px ui-monospace, monospace; box-sizing:border-box;
+            background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:4px; }
+  .muted { color:var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>RA app check</h1>
+<p class="lede">Checks the Entra app UO IT registered against the RA site: sign-in, token scopes,
+read and write on <code>O365_hulacon_RAs</code>, and refusal on any other site.</p>
+
+<section>
+  <h2>1. Settings</h2>
+  <table>
+    <tr><th>Client ID</th><td><code id="cid"></code></td></tr>
+    <tr><th>Authority</th><td><code id="auth"></code></td></tr>
+    <tr><th>Redirect URI</th><td><input type="text" id="redir">
+      <div class="muted">Must match a redirect URI IT registered, character for character (trailing slash included),
+      and this page must be served at it. Changing it reloads nothing; sign in again after editing.</div></td></tr>
+    <tr><th>List to read</th><td><input type="text" id="list" placeholder="URL name of a List on the RA site">
+      <div class="muted">The List's URL name (SharePoint drops hyphens), e.g. the part after <code>/Lists/</code>.</div></td></tr>
+    <tr><th>Media folder</th><td><input type="text" id="media" placeholder="folder in the site's Documents library"></td></tr>
+    <tr><th>Sites that must be refused</th><td><input type="text" id="other" placeholder="/sites/one, /sites/two"><div class="muted">Sites you can open but the app was not granted, comma-separated. The check counts entries; it reads no names or files.</div></td></tr>
+    <tr><th>List for the write check</th><td><input type="text" id="wlist" placeholder="defaults to the List to read">
+      <div class="muted">A scratch List with no required columns is cleanest. The test row is deleted straight after.</div></td></tr>
+    <tr><th>Extra fields for the test row</th><td><input type="text" id="wfields" placeholder='JSON, e.g. {"col": "value"}'>
+      <div class="muted">Only if the write List has validation the defaults won't pass.</div></td></tr>
+  </table>
+</section>
+
+<section>
+  <h2>2. Sign in, then run the checks</h2>
+  <button id="signin">Sign in</button>
+  <button id="read" disabled>Run read checks</button>
+  <button id="write" disabled>Run write check (creates one row, then deletes it)</button>
+  <button id="signout" disabled>Sign out</button>
+  <p id="who" class="muted"></p>
+  <table id="results"><tr><th>Check</th><th>Result</th><th>Detail</th></tr></table>
+</section>
+
+<section>
+  <h2>3. Report (copy this and send it back to the lab)</h2>
+  <p class="muted">Status codes, error codes and scopes only; no names or emails.</p>
+  <textarea id="report" readonly></textarea>
+  <button id="copy">Copy report</button>
+</section>
+
+<section>
+  <h2>What an error means</h2>
+  <table>
+    <tr><th>Code</th><th>Meaning</th><th>Ask IT for</th></tr>
+    <tr><td>AADSTS50011</td><td>Redirect URI not registered</td><td>Add the URI in Settings, exactly, under the <b>Single-page application</b> platform</td></tr>
+    <tr><td>AADSTS9002326</td><td>URI is registered under the Web platform, not SPA</td><td>Move it to Single-page application. A Web app would need a client secret, which a public page must never hold</td></tr>
+    <tr><td>AADSTS7000218</td><td>App is configured as a confidential client</td><td>Same as above: SPA platform, no secret</td></tr>
+    <tr><td>AADSTS65001 / 90094</td><td>Consent missing for a requested permission</td><td>Admin consent for delegated <code>User.Read</code> + <code>Sites.Selected</code></td></tr>
+    <tr><td>AADSTS50105</td><td>Signed-in user isn't assigned to the app</td><td>Assign the group <code>O365_hulacon_RAs</code> (and check you are in it)</td></tr>
+    <tr><td>AADSTS700016</td><td>App not found in the UO tenant</td><td>Confirm the client ID</td></tr>
+    <tr><td>Graph 403 on the RA site</td><td>No <code>Sites.Selected</code> grant for this app on this site</td><td>Grant the app on <code>/sites/O365_hulacon_RAs</code></td></tr>
+    <tr><td>Graph 403 on the write check only</td><td>The site grant is <code>read</code></td><td>Change the grant's role to <code>write</code></td></tr>
+  </table>
+</section>
+
+<script>
+"use strict";
+const CLIENT_ID = "186f88ec-3fd3-4f6a-ad11-e3252a8a6a07";
+const AUTHORITY = "https://login.microsoftonline.com/uoregon.edu";
+const SCOPES = ["User.Read", "Sites.Selected"];
+const HOST = "uoregon.sharepoint.com";
+const RA_SITE = "/sites/O365_hulacon_RAs";
+// Task-specific names are entered on the page, never written here: this file may be served publicly.
+const FIELDS = ["list", "media", "other", "wlist", "wfields"];
+const G = "https://graph.microsoft.com/v1.0";
+
+const $ = id => document.getElementById(id);
+const rows = [];   // {check, result, detail}
+let pca, account, ctx = {};
+
+function defaultRedirect() { return location.origin + location.pathname.replace(/index\.html$/, ""); }
+$("cid").textContent = CLIENT_ID; $("auth").textContent = AUTHORITY;
+$("redir").value = sessionStorage.getItem("appcheck.redirect") || defaultRedirect();
+$("redir").addEventListener("change", e => sessionStorage.setItem("appcheck.redirect", e.target.value.trim()));
+for (const f of FIELDS) {
+  $(f).value = sessionStorage.getItem("appcheck." + f) || "";
+  $(f).addEventListener("change", e => sessionStorage.setItem("appcheck." + f, e.target.value.trim()));
+}
+const val = f => $(f).value.trim();
+
+function record(check, result, detail) {
+  rows.push({ check, result, detail: detail || "" });
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td>${check}</td><td class="${result}">${result}</td><td><pre></pre></td>`;
+  tr.querySelector("pre").textContent = detail || "";
+  $("results").appendChild(tr);
+  renderReport();
+}
+function renderReport() {
+  const lines = [
+    `app-check ${new Date().toISOString()}`,
+    `client_id=${CLIENT_ID} redirect=${$("redir").value} origin=${location.origin}`,
+    ...(ctx.tokenSummary ? [ctx.tokenSummary] : []),
+    ...rows.map(r => `${r.result.padEnd(4)} ${r.check} :: ${r.detail.split("\n")[0]}`),
+  ];
+  $("report").value = lines.join("\n");
+}
+function aadCode(e) { const m = String(e && (e.errorMessage || e.message || e)).match(/AADSTS\d+/); return m ? m[0] : (e && e.errorCode) || "unknown"; }
+
+function decodeJwt(t) {
+  try { const p = t.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+        return JSON.parse(decodeURIComponent(escape(atob(p + "===".slice((p.length + 3) % 4))))); }
+  catch { return null; }
+}
+
+async function token() {
+  const req = { scopes: SCOPES, account };
+  try { return (await pca.acquireTokenSilent(req)).accessToken; }
+  catch (e) {
+    if (e instanceof msal.InteractionRequiredAuthError) { await pca.acquireTokenRedirect(req); return null; }
+    throw e;
+  }
+}
+async function graph(method, path, body) {
+  const t = await token(); if (!t) return { status: 0 };
+  const r = await fetch(path.startsWith("http") ? path : G + path, {
+    method, headers: { Authorization: "Bearer " + t, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined });
+  let json = null; try { json = await r.json(); } catch {}
+  return { status: r.status, json };
+}
+function errDetail(res) {
+  const e = res.json && res.json.error; return `HTTP ${res.status}` + (e ? ` ${e.code}: ${e.message}` : "");
+}
+
+async function readChecks() {
+  $("read").disabled = true;
+  // a. token scopes: delegated (scp) vs application (roles)
+  const t = await token(); if (!t) return;
+  const c = decodeJwt(t) || {};
+  const scp = (c.scp || "").split(" ").filter(Boolean), roles = c.roles || [];
+  ctx.tokenSummary = `token aud=${c.aud} scp=[${scp.join(" ")}] roles=[${roles.join(" ")}]`;
+  record("Token is delegated and carries Sites.Selected",
+    scp.includes("Sites.Selected") && roles.length === 0 ? "PASS" : "FAIL",
+    `scp: ${scp.join(" ") || "(none)"}\nroles: ${roles.join(" ") || "(none)"}`);
+
+  // b. identity Graph returns
+  let r = await graph("GET", "/me?$select=userPrincipalName,userType");
+  record("/me returns a UPN", r.status === 200 && r.json.userPrincipalName ? "PASS" : "FAIL",
+    r.status === 200 ? `userType: ${r.json.userType || "(not returned)"}; UPN present` : errDetail(r));
+
+  // c. the granted site resolves
+  r = await graph("GET", `/sites/${HOST}:${RA_SITE}?$select=id,displayName,webUrl`);
+  if (r.status !== 200) { record("RA site readable", "FAIL", errDetail(r)); return finishRead(); }
+  ctx.siteId = r.json.id;
+  record("RA site readable", "PASS", `HTTP 200 (${r.json.displayName})`);
+
+  // d. lists, and the named Lists among them
+  r = await graph("GET", `/sites/${ctx.siteId}/lists?$select=id,name,displayName`);
+  if (r.status !== 200) { record("Lists readable", "FAIL", errDetail(r)); }
+  else {
+    const find = n => { const h = n && r.json.value.find(l => l.name === n); return h && h.id; };
+    ctx.listId = find(val("list"));
+    ctx.wlistId = find(val("wlist") || val("list"));
+    record("Lists readable" + (val("list") ? "; named List found" : ""),
+      !val("list") || ctx.listId ? "PASS" : "FAIL",
+      `${r.json.value.length} lists` + (val("list") ? `; named List: ${ctx.listId ? "found" : "NOT found"}` : "; no List named, item check skipped"));
+  }
+
+  // e. List items, with what createdBy carries
+  if (ctx.listId) {
+    r = await graph("GET", `/sites/${ctx.siteId}/lists/${ctx.listId}/items?$expand=fields&$top=20`);
+    if (r.status === 200) {
+      const cb = (r.json.value[0] || {}).createdBy;
+      const u = cb && cb.user ? cb.user : {};
+      record("List items readable", "PASS",
+        `${r.json.value.length} item(s) visible; createdBy.user carries: ${Object.keys(u).join(", ") || "(no items)"}`);
+    } else record("List items readable", "FAIL", errDetail(r));
+  }
+
+  // f. media folder in Documents
+  if (val("media")) {
+    r = await graph("GET", `/sites/${ctx.siteId}/drive/root:/${val("media").split("/").map(encodeURIComponent).join("/")}:/children?$select=name,size,file`);
+    record("Media folder readable", r.status === 200 ? "PASS" : "FAIL",
+      r.status === 200 ? `${r.json.value.length} file(s)` : errDetail(r));
+  } else record("Media folder readable", "SKIP", "no folder named");
+
+  // g. sites the user can open but the app wasn't granted are refused (the point of Sites.Selected).
+  //    Resolving a site's ID is not the same as reading it, so when the ID resolves, try its contents.
+  //    404 also counts as refused: Graph may hide a site it won't serve.
+  const others = val("other").split(",").map(x => x.trim()).filter(Boolean);
+  if (!others.length) record("Other site refused", "SKIP", "no site named");
+  for (const [i, o] of others.entries()) {
+    const name = `Other site ${i + 1} contents refused`, refused = x => x.status === 403 || x.status === 404;
+    r = await graph("GET", `/sites/${HOST}:${o}?$select=id`);
+    if (refused(r)) { record(name, "PASS", `site ID: ${errDetail(r)}`); continue; }
+    if (r.status !== 200) { record(name, "INFO", `inconclusive; site ID: ${errDetail(r)}`); continue; }
+    const id = r.json.id;
+    const L = await graph("GET", `/sites/${id}/lists?$select=id`);
+    const D = await graph("GET", `/sites/${id}/drive/root/children?$select=id`);
+    const say = x => x.status === 200 ? `HTTP 200, ${x.json.value.length} entries` : `HTTP ${x.status} ${(x.json && x.json.error && x.json.error.code) || ""}`.trim();
+    const leaks = [L, D].some(x => x.status === 200 && x.json.value.length);
+    // On a site the app was not granted, the ID resolves and /lists answers 200 with nothing in it, while files are
+    // refused. Every site has at least a Documents library, so an empty list means the contents are withheld.
+    const withheld = x => refused(x) || (x.status === 200 && !x.json.value.length);
+    record(name, leaks ? "FAIL" : withheld(L) && refused(D) ? "PASS" : "INFO",
+      `site ID: HTTP 200; lists: ${say(L)}; files: ${say(D)}`);
+  }
+
+  finishRead();
+}
+function finishRead() { $("read").disabled = false; $("write").disabled = !ctx.wlistId; renderReport(); }
+
+async function writeCheck() {
+  if (!ctx.wlistId) return;
+  let extra = {};
+  if (val("wfields")) {
+    try { extra = JSON.parse(val("wfields")); }
+    catch (e) { record("Write: extra fields", "FAIL", "not valid JSON: " + e.message); return; }
+  }
+  $("write").disabled = true;
+  const L = `/sites/${ctx.siteId}/lists/${ctx.wlistId}`;
+  // Fill required columns by type, then apply the extra fields the List's validation needs.
+  let r = await graph("GET", `${L}/columns`);
+  if (r.status !== 200) { record("Columns readable", "FAIL", errDetail(r)); $("write").disabled = false; return; }
+  const fields = { Title: "APP-CHECK test row, safe to delete" };
+  for (const col of r.json.value) {
+    if (col.readOnly || col.hidden || !col.required || fields[col.name] !== undefined) continue;
+    if (col.choice) fields[col.name] = col.choice.choices[0];
+    else if (col.number) fields[col.name] = col.number.minimum != null ? col.number.minimum : 0;
+    else if (col.text) fields[col.name] = "APP-CHECK";
+  }
+  Object.assign(fields, extra);
+  r = await graph("POST", `${L}/items`, { fields });
+  if (r.status !== 201) {
+    record("Write: create row", "FAIL", errDetail(r) + `\nfields sent: ${Object.keys(fields).join(", ")}`);
+    $("write").disabled = false; return;
+  }
+  const id = r.json.id;
+  record("Write: create row", "PASS", `HTTP 201, item id ${id}`);
+  // Read it back: is the row visible to its author through the app, and which identity fields does it carry?
+  r = await graph("GET", `${L}/items/${id}?$expand=fields`);
+  const u = (r.status === 200 && r.json.createdBy && r.json.createdBy.user) || {};
+  record("Write: read the row back", r.status === 200 ? "PASS" : "FAIL",
+    r.status === 200 ? `createdBy.user carries: ${Object.keys(u).join(", ") || "(nothing)"}; createdBy.application: ${r.json.createdBy && r.json.createdBy.application ? "present" : "absent"}` : errDetail(r));
+  r = await graph("GET", `${L}/items?$top=200`);
+  record("Write: row appears in the List", r.status === 200 && r.json.value.some(x => x.id === id) ? "PASS" : "FAIL",
+    r.status === 200 ? `${r.json.value.length} item(s) visible` : errDetail(r));
+  r = await graph("DELETE", `${L}/items/${id}`);
+  record("Write: delete the test row", r.status === 204 ? "PASS" : "FAIL",
+    r.status === 204 ? "HTTP 204" : errDetail(r) + ` (delete item ${id} by hand)`);
+  $("write").disabled = false;
+}
+
+function signedIn(acc) {
+  account = acc;
+  $("who").textContent = "Signed in. Token requests use this account.";
+  $("signin").disabled = true; $("read").disabled = false; $("signout").disabled = false;
+}
+
+async function main() {
+  if (typeof msal === "undefined") {
+    record("MSAL library loaded", "FAIL",
+      "msal-browser 4.30.0 did not load from cdn.jsdelivr.net (blocked, offline, or integrity mismatch). See the browser console.");
+    return;
+  }
+  pca = new msal.PublicClientApplication({
+    auth: { clientId: CLIENT_ID, authority: AUTHORITY, redirectUri: $("redir").value },
+    cache: { cacheLocation: "sessionStorage" },
+  });
+  await pca.initialize();
+  try {
+    const res = await pca.handleRedirectPromise();
+    if (res && res.account) { record("Sign-in", "PASS", "redirect returned an account"); signedIn(res.account); }
+    else if (pca.getAllAccounts()[0]) signedIn(pca.getAllAccounts()[0]);
+  } catch (e) {
+    record("Sign-in", "FAIL", `${aadCode(e)}: ${(e.errorMessage || e.message || "").split("\n")[0]}`);
+  }
+  $("signin").onclick = () => pca.loginRedirect({ scopes: SCOPES, redirectUri: $("redir").value, prompt: "select_account" });
+  $("read").onclick = () => readChecks().catch(e => record("Read checks", "FAIL", `${aadCode(e)}: ${e.message}`));
+  $("write").onclick = () => writeCheck().catch(e => record("Write check", "FAIL", `${aadCode(e)}: ${e.message}`));
+  $("signout").onclick = () => pca.logoutRedirect({ account, postLogoutRedirectUri: $("redir").value });
+  $("copy").onclick = () => navigator.clipboard.writeText($("report").value);
+  renderReport();
+}
+main();
+</script>
+</body>
+</html>
